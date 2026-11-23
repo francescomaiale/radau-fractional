@@ -20,7 +20,13 @@ The initial release contains solver v36 with the 18 November 2026 correction to 
 
 The [proof index](proofs/README.md) maps results in *Sharp residual bounds and certified acceptance for kernel-compressed Radau integration of fractional diffusion* to their checkers and mathematical inputs. The interval certificates and explicit examples in that directory let a reader verify the bounds independently of the Fortran solver.
 
-The tag `paper-2026-11-18` identifies the solver and proof files accompanying the frozen article. Use the `main` branch for subsequent solver updates. The authors retain the numerical experiment records and can provide them privately to referees on request.
+The tag `paper-2026-11-18` identifies the solver and proof files accompanying the frozen article. Use the `main` branch for subsequent solver updates.
+
+## Numerical data
+
+The test inputs, numerical results and retained run records are in a single unpublished Zenodo dataset with reserved DOI [10.5281/zenodo.24481097](https://doi.org/10.5281/zenodo.24481097).
+
+Start with `radau-fractional-test-data-v1.zip` (12.62 MB) for the inputs and values behind Tables 2–7 and Figures 2–4. The dataset README and `RUN-ARCHIVES.csv` identify the 34 separate run archives. For the full 833-endpoint L5 check, the archive beginning with `runs-20` contains the checkpoints and `runs-26` contains the replay results at 60 and 90 digits.
 
 ## Authors and licensing
 
