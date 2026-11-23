@@ -1,0 +1,12 @@
+.DS_Store
+/build*/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.mod
+*.smod
+/runs/
+*.bin
+*.log
+/.venv/

@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "Cite the tag or commit you used. The paper-2026-11-18 tag identifies the software and proof certificates accompanying the article."
+title: "Kernel-compressed Radau solver for fractional diffusion"
+type: software
+authors:
+  - family-names: Maiale
+    given-names: Francesco Paolo
+  - family-names: Guglielmi
+    given-names: Nicola
+  - family-names: Mautone
+    given-names: Teresa
