@@ -670,3 +670,157 @@ contains
     end function real_equal_exact
 
 end module radau_run_witness
+
+! Compile these reductions separately from the step routine to preserve
+! the two explicit-shape calls without compiler-dependent directives.
+! Keeping the certificate code in this file also preserves the build order.
+module radau_certificate_kernels
+    use precision_mod, only: dp
+    implicit none
+    private
+    public :: certificate_squares, certificate_add_square, r3_pass1, r3_pass2
+
+    ! Certificate reductions keep extreme squares in separately scaled binary64 bins.
+    type :: certificate_squares
+        real(dp) :: small = 0.0_dp, ordinary = 0.0_dp, large = 0.0_dp
+    end type certificate_squares
+
+contains
+
+    ! For any nonzero binary64 x, the selected power-of-two rescaling is
+    ! exact and its square is normal. Even 2^63 inputs cannot overflow a bin:
+    ! the largest possible individual square in any bin is at most 2^900.
+    pure elemental subroutine certificate_add_square(q,x)
+        type(certificate_squares), intent(inout) :: q
+        real(dp), intent(in) :: x
+        real(dp) :: scaled
+        if (abs(x) < 2.0_dp**(-500)) then
+            scaled = x*2.0_dp**600
+            q%small = q%small+scaled*scaled
+        else if (abs(x) >= 2.0_dp**450) then
+            scaled = x*2.0_dp**(-600)
+            q%large = q%large+scaled*scaled
+        else
+            q%ordinary = q%ordinary+x*x
+        end if
+    end subroutine certificate_add_square
+
+    ! Isolate both memory loops. The contiguous arrays are disjoint workspace slices.
+    ! Keep the mode order, two-level reduction and protected sums of squares.
+    subroutine r3_pass1(nx,ny,r3_m,r3_b,zold,r3_p,r3_s,r3_om,cc,luold,fstage,u0,uold, &
+                        r3_pm,r3_k0,r3_u,r3_g1,r3_gmb,r3_tiny,stage_a,r3_store,qfield, &
+                        r3_z_sq,r3_delta_sq,r3_k0_sq)
+        integer, intent(in) :: nx,ny,r3_m,r3_b
+        real(dp), intent(in) :: zold(r3_m,nx,ny),r3_p(3,r3_m),r3_s(3,r3_m),r3_om(r3_m),cc(r3_m)
+        real(dp), intent(in) :: luold(nx,ny),fstage(4,nx,ny),u0(nx,ny),uold(nx,ny)
+        real(dp), intent(in) :: r3_pm(3,3),r3_k0(3,3),r3_u,r3_g1,r3_gmb,r3_tiny
+        real(dp), intent(out) :: stage_a(3,nx,ny),r3_store(4,nx,ny),qfield(nx,ny)
+        type(certificate_squares), intent(inout) :: r3_z_sq(r3_m),r3_delta_sq,r3_k0_sq(3)
+        integer :: i,j,l,r3_l0,r3_l1
+        real(dp) :: r3_w(3),r3_v(3),r3_zl,r3_uc,r3_dhat,r3_aq,r3_ab
+        real(dp) :: r3_a1,r3_a2,r3_a3,r3_s1a,r3_s2a,r3_s3a,r3_ac
+        real(dp) :: r3_pd1,r3_pd2,r3_pd3,r3_ps1,r3_ps2,r3_ps3,r3_pc
+        do j = 1, ny
+            do i = 1, nx
+                r3_a1 = 0.0_dp
+                r3_a2 = 0.0_dp
+                r3_a3 = 0.0_dp
+                r3_s1a = 0.0_dp
+                r3_s2a = 0.0_dp
+                r3_s3a = 0.0_dp
+                r3_aq = 0.0_dp
+                r3_ac = 0.0_dp
+                r3_ab = 0.0_dp
+                do r3_l0 = 1, r3_m, r3_b
+                    r3_l1 = min(r3_l0+r3_b-1,r3_m)
+                    r3_pd1 = 0.0_dp
+                    r3_pd2 = 0.0_dp
+                    r3_pd3 = 0.0_dp
+                    r3_ps1 = 0.0_dp
+                    r3_ps2 = 0.0_dp
+                    r3_ps3 = 0.0_dp
+                    r3_pc = 0.0_dp
+                    do l = r3_l0, r3_l1
+                        r3_zl = zold(l,i,j)
+                        r3_pd1 = r3_pd1+r3_p(1,l)*r3_zl
+                        r3_pd2 = r3_pd2+r3_p(2,l)*r3_zl
+                        r3_pd3 = r3_pd3+r3_p(3,l)*r3_zl
+                        r3_ps1 = r3_ps1+r3_s(1,l)*r3_zl
+                        r3_ps2 = r3_ps2+r3_s(2,l)*r3_zl
+                        r3_ps3 = r3_ps3+r3_s(3,l)*r3_zl
+                        r3_pc = r3_pc+cc(l)*r3_zl
+                        r3_aq = r3_aq+r3_om(l)*r3_zl
+                        r3_ab = r3_ab+cc(l)*abs(r3_zl)
+                        call certificate_add_square(r3_z_sq(l),r3_zl)
+                    end do
+                    r3_a1 = r3_a1+r3_pd1
+                    r3_a2 = r3_a2+r3_pd2
+                    r3_a3 = r3_a3+r3_pd3
+                    r3_s1a = r3_s1a+r3_ps1
+                    r3_s2a = r3_s2a+r3_ps2
+                    r3_s3a = r3_s3a+r3_ps3
+                    r3_ac = r3_ac+r3_pc
+                end do
+                r3_w = luold(i,j)+fstage(2:4,i,j)
+                stage_a(1,i,j) = (r3_pm(1,1)*r3_w(1)+r3_pm(1,2)*r3_w(2)+r3_pm(1,3)*r3_w(3))-r3_a1
+                stage_a(2,i,j) = (r3_pm(2,1)*r3_w(1)+r3_pm(2,2)*r3_w(2)+r3_pm(2,3)*r3_w(3))-r3_a2
+                stage_a(3,i,j) = (r3_pm(3,1)*r3_w(1)+r3_pm(3,2)*r3_w(2)+r3_pm(3,3)*r3_w(3))-r3_a3
+                r3_store(1,i,j) = r3_s1a
+                r3_store(2,i,j) = r3_s2a
+                r3_store(3,i,j) = r3_s3a
+                r3_store(4,i,j) = r3_ab
+                qfield(i,j) = r3_aq
+                r3_uc = r3_ac+u0(i,j)
+                r3_dhat = r3_uc-uold(i,j)
+                call certificate_add_square(r3_delta_sq,abs(r3_dhat)/(1.0_dp-r3_u)+r3_g1*abs(r3_uc)+ &
+                    r3_gmb*r3_ab+r3_tiny)
+                r3_v = matmul(r3_k0,abs(r3_w))+r3_tiny
+                call certificate_add_square(r3_k0_sq,r3_v)
+            end do
+        end do
+    end subroutine r3_pass1
+
+    subroutine r3_pass2(nx,ny,r3_m,h,zold,znew,r3_rho,r3_beta,luold,fstage,stage_a,r3_store,u0, &
+                        r3_g,sigma_err,r3_theta,r3_g1,r3_g2,r3_gb3,r3_ks,r3_kes,r3_eg,r3_tiny, &
+                        stage_b,unew,qfield,r3_e_sq,r3_eta_sq)
+        integer, intent(in) :: nx,ny,r3_m
+        real(dp), intent(in) :: h,zold(r3_m,nx,ny),r3_rho(r3_m),r3_beta(r3_m,3)
+        real(dp), intent(in) :: luold(nx,ny),fstage(4,nx,ny),stage_a(3,nx,ny),r3_store(4,nx,ny),u0(nx,ny)
+        real(dp), intent(in) :: r3_g(3,3),sigma_err,r3_theta(3),r3_g1,r3_g2,r3_gb3,r3_ks(3),r3_kes(3),r3_eg(3,3),r3_tiny
+        real(dp), intent(out) :: znew(r3_m,nx,ny),stage_b(3,nx,ny),unew(nx,ny)
+        real(dp), intent(inout) :: qfield(nx,ny)
+        type(certificate_squares), intent(inout) :: r3_e_sq(3),r3_eta_sq(3)
+        real(dp) :: r3_w(3),r3_gw(3),r3_uh(3),r3_v(3),r3_s1
+        integer :: i,j,l,a
+        do j = 1, ny
+            do i = 1, nx
+                r3_w = luold(i,j)+fstage(2:4,i,j)+h*stage_a(:,i,j)
+                do l = 1, r3_m
+                    znew(l,i,j) = r3_rho(l)*zold(l,i,j)+(r3_beta(l,1)*r3_w(1)+r3_beta(l,2)*r3_w(2)+ &
+                        r3_beta(l,3)*r3_w(3))
+                end do
+                do a = 1, 3
+                    r3_gw(a) = r3_g(a,1)*r3_w(1)+r3_g(a,2)*r3_w(2)+r3_g(a,3)*r3_w(3)
+                    r3_uh(a) = (r3_store(a,i,j)+r3_gw(a))+u0(i,j)
+                end do
+                stage_b(:,i,j) = r3_uh
+                unew(i,j) = r3_uh(3)
+                qfield(i,j) = qfield(i,j)+sigma_err*(luold(i,j)+fstage(1,i,j))+ &
+                    (r3_theta(1)*r3_w(1)+r3_theta(2)*r3_w(2)+r3_theta(3)*r3_w(3))
+                do a = 1, 3
+                    r3_v(a) = r3_g2*(abs(luold(i,j))+abs(fstage(1+a,i,j))+h*abs(stage_a(a,i,j)))+r3_tiny
+                end do
+                call certificate_add_square(r3_e_sq,r3_v)
+                r3_s1 = r3_store(4,i,j)
+                do a = 1, 3
+                    r3_v(a) = r3_g1*abs(r3_uh(a))+(r3_gb3*r3_ks(a)+r3_kes(a))*r3_s1+ &
+                        (r3_gb3*abs(r3_g(a,1))+r3_eg(a,1))*abs(r3_w(1))+ &
+                        (r3_gb3*abs(r3_g(a,2))+r3_eg(a,2))*abs(r3_w(2))+ &
+                        (r3_gb3*abs(r3_g(a,3))+r3_eg(a,3))*abs(r3_w(3))+r3_tiny
+                end do
+                call certificate_add_square(r3_eta_sq,r3_v)
+            end do
+        end do
+    end subroutine r3_pass2
+
+end module radau_certificate_kernels

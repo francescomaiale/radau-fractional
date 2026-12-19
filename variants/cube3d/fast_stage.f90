@@ -192,9 +192,14 @@ contains
             ! CG and COCG need a symmetric definite family. The general stencil is a(x) u_xx + c(x) u_yy + upwinded drift + cross
             ! term + g u: the drift of the uptake drivers, a cross term or variable a, c break the symmetry, and g > 0 (Allen-Cahn)
             ! the definiteness.
-            symmetric = maxval(abs(op%d_coef)) == 0.0_dp .and. maxval(abs(op%e_coef)) == 0.0_dp .and. &
-                maxval(abs(op%b_coef)) == 0.0_dp .and. maxval(op%a_coef) == minval(op%a_coef) .and. &
-                maxval(op%c_coef) == minval(op%c_coef) .and. maxval(op%g_coef) <= 0.0_dp
+            ! The coupled BiCGStab path never selects CG or COCG.
+            ! Preserve the symmetry check for scalar or split solves.
+            symmetric = .false.
+            if (mode /= MODE_LEAN .or. (coupling(1,1) > 0.0_dp .and. sum(abs(coupling))-abs(coupling(1,1)) == 0.0_dp)) then
+                symmetric = maxval(abs(op%d_coef)) == 0.0_dp .and. maxval(abs(op%e_coef)) == 0.0_dp .and. &
+                    maxval(abs(op%b_coef)) == 0.0_dp .and. maxval(op%a_coef) == minval(op%a_coef) .and. &
+                    maxval(op%c_coef) == minval(op%c_coef) .and. maxval(op%g_coef) <= 0.0_dp
+            end if
             call solve_lean(solver, h, coupling, b, x, options, result, symmetric, ok)
             if (ok .and. drift_scaled) n_drift = n_drift+1
         else if (mode /= MODE_PROD) then
@@ -567,7 +572,30 @@ contains
     subroutine ensure_pool(solver)
         type(FracPDESolver2D), intent(in) :: solver
         integer(int64) :: nn, need
-        if (allocated(pool)) return
+        real(dp), save :: cached_mesh(4) = 0.0_dp
+        real(dp) :: mesh(4)
+        ! A serial application may change resolution or spacing between solves.
+        ! mu(1) and nu(1) also distinguish a periodic transform from Dirichlet.
+        mesh = [solver%dx,solver%dy,0.0_dp,0.0_dp]
+        if (allocated(solver%dst_plan%mu)) mesh(3) = solver%dst_plan%mu(1)
+        if (allocated(solver%dst_plan%nu)) mesh(4) = solver%dst_plan%nu(1)
+        if (allocated(pool)) then
+            if (nx == solver%Nx .and. ny == solver%Ny .and. all(cached_mesh == mesh)) return
+            key_inv = -1.0_dp
+            key_prec = -1.0_dp
+            key_c = -1.0_dp
+            key_drift = huge(1.0_dp)
+            drift_usable = .false.
+            drift_scaled = .false.
+            if (allocated(d_field)) deallocate(d_field,d_inv,d_buf,lam_x,lam_y)
+            cached_mesh = mesh
+            if (nx == solver%Nx .and. ny == solver%Ny) return
+            ! All active pointers are reassociated below, in the original order.
+            deallocate(pool)
+            pool_used = 0_int64
+            n_placed = 0
+        end if
+        cached_mesh = mesh
         nx = solver%Nx; ny = solver%Ny
         nn = int(nx, int64)*int(ny, int64)
         ! always: 19 real fields, 5 stage fields; lean: 8 more stage fields and the modal inverses; split: 13 complex fields

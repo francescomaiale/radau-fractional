@@ -177,7 +177,8 @@ contains
         real(dp), intent(in)  :: u(op%Nx, op%Ny)
         real(dp), intent(out) :: Lu(op%Nx, op%Ny)
 
-        integer :: i, j, Nx, Ny
+        integer :: i, j, Nx, Ny, stride
+        logical :: plain
         real(dp) :: dx, dy, dx2, dy2, dxdy
         real(dp) :: uxx, uyy, uxy, ux, uy
         real(dp) :: uim, uip, ujm, ujp  ! Neighbours (with BC)
@@ -186,9 +187,33 @@ contains
         dx = op%dx; dy = op%dy
         dx2 = dx * dx; dy2 = dy * dy; dxdy = 4.0d0 * dx * dy
 
-        !$omp parallel do collapse(2) private(i,j,uim,uip,ujm,ujp,uxx,uyy,uxy,ux,uy)
+        ! Read the live coefficients, even when the cached diagnostic flag is stale.
+        plain = Nx > 2 .and. Ny > 2 .and. all(op%b_coef == 0.0_dp)
+        !$omp parallel do private(i,j,stride,uim,uip,ujm,ujp,uxx,uyy,uxy,ux,uy)
         do j = 1, Ny
-            do i = 1, Nx
+            stride = 1
+            if (plain .and. j > 1 .and. j < Ny) then
+                ! Vectorizable interior for a five-point stencil. Select the
+                ! upwind neighbours before subtracting and dividing. A zero
+                ! drift gives a zero difference, including at a signed zero.
+                stride = Nx-1
+                do i = 2, Nx-1
+                    uxx = (u(i+1,j) - 2.0_dp*u(i,j) + u(i-1,j)) / dx2
+                    uyy = (u(i,j+1) - 2.0_dp*u(i,j) + u(i,j-1)) / dy2
+                    ux = (merge(u(i+1,j),u(i,j),op%d_coef(i,j)>0.0_dp) &
+                         -merge(u(i-1,j),u(i,j),op%d_coef(i,j)<0.0_dp)) / dx
+                    uy = (merge(u(i,j+1),u(i,j),op%e_coef(i,j)>0.0_dp) &
+                         -merge(u(i,j-1),u(i,j),op%e_coef(i,j)<0.0_dp)) / dy
+                    Lu(i,j) = op%a_coef(i,j) * uxx &
+                             + 2.0_dp * op%b_coef(i,j) * 0.0_dp &
+                             + op%c_coef(i,j) * uyy &
+                             + op%d_coef(i,j) * ux &
+                             + op%e_coef(i,j) * uy &
+                             + op%g_coef(i,j) * u(i,j)
+                end do
+            end if
+            ! All rows with a cross derivative, otherwise just the boundary.
+            do i = 1, Nx, stride
                 ! Neighbours with Dirichlet BC (u=0 at boundaries)
                 uim = u(max(1, i-1), j); if (i == 1) uim = 0.0d0
                 uip = u(min(Nx, i+1), j); if (i == Nx) uip = 0.0d0

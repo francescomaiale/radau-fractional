@@ -63,7 +63,7 @@ module dst_backend
     integer(int64), save :: count_plan_builds = 0_int64
 
     public :: dst_plan_init, dst_plan_destroy, dst_plan_valid
-    public :: dst2_real_out_of_place, dst2_complex_out_of_place
+    public :: dst2_real_out_of_place, dst2_complex_out_of_place, dst2_real_grid
     public :: dst2_real_inplace, dst2_complex_inplace
     public :: dst_benchmark_cleanup, dst_benchmark_reset_counters
     public :: dst_benchmark_get_counters
@@ -267,17 +267,35 @@ contains
         real(dp), intent(inout) :: workspace(:,:)
         integer, intent(out), optional :: info
         integer :: status
+        if (plan%valid()) then
+            call dst2_real_grid(plan%nx,plan%ny,v,vhat,workspace,status)
+        else
+            vhat = 0.0_dp
+            status = DST_BAD_INPUT
+        end if
+        if (present(info)) info = status
+    end subroutine dst2_real_out_of_place
+
+    ! The real FFTW transform depends only on the grid dimensions. For a
+    ! Krylov solve the plan is validated once on entry and is immutable
+    ! through every application. Each transform still checks its own data.
+    subroutine dst2_real_grid(nx, ny, v, vhat, workspace, info)
+        integer, intent(in) :: nx,ny
+        real(dp), intent(in) :: v(:,:)
+        real(dp), intent(out) :: vhat(:,:)
+        real(dp), intent(inout) :: workspace(:,:)
+        integer, intent(out) :: info
+        integer :: status
         status = DST_BAD_INPUT
-        vhat = 0.0_dp
-        if (.not. plan%valid()) goto 900
-        if (size(v,1) /= plan%nx .or. size(v,2) /= plan%ny .or. &
-            size(vhat,1) /= plan%nx .or. size(vhat,2) /= plan%ny .or. &
-            size(workspace,1) /= plan%nx .or. size(workspace,2) /= plan%ny) goto 900
+        if (nx < 1 .or. ny < 1) goto 900
+        if (size(v,1) /= nx .or. size(v,2) /= ny .or. &
+            size(vhat,1) /= nx .or. size(vhat,2) /= ny .or. &
+            size(workspace,1) /= nx .or. size(workspace,2) /= ny) goto 900
         if (.not. all(ieee_is_finite(v))) then
             status = DST_NONFINITE
             goto 900
         end if
-        call ensure_cached_plan(plan%nx,plan%ny,status)
+        call ensure_cached_plan(nx,ny,status)
         if (status /= DST_SUCCESS) goto 900
         cached_input = v
         call fftw_execute_r2r(cached_plan,cached_input,cached_output)
@@ -285,13 +303,11 @@ contains
         vhat = cached_scale*cached_output
         if (.not. all(ieee_is_finite(vhat))) then
             status = DST_NONFINITE
-            vhat = 0.0_dp
-            goto 900
         end if
-        status = DST_SUCCESS
 900     continue
-        if (present(info)) info = status
-    end subroutine dst2_real_out_of_place
+        if (status /= DST_SUCCESS) vhat = 0.0_dp
+        info = status
+    end subroutine dst2_real_grid
 
     ! The complex transform is deliberately the unaccelerated reference.
     subroutine dst2_complex_out_of_place(plan, v, vhat, workspace, info)

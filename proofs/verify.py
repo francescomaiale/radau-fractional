@@ -7,6 +7,8 @@ import sys
 CHECKS = (
     "dissipative_step",
     "dissipative_run",
+    "sharp_run",
+    "time_averages",
     "memory_propagation",
     "monotone_endpoint",
     "monotone_stage",

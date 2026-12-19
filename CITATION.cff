@@ -1,7 +1,16 @@
 cff-version: 1.2.0
-message: "Cite the tag or commit you used. The paper-2026-11-18 tag identifies the software and proof certificates accompanying the article."
+message: "Cite this software version for the updated solver and nine proof checks. The tag paper-2026-11-18 identifies the earlier solver and seven checks."
 title: "Kernel-compressed Radau solver for fractional diffusion"
 type: software
+version: "arxiv-v1"
+repository-code: "https://github.com/francescomaiale/radau-fractional"
+license: MIT
+keywords:
+  - fractional diffusion
+  - Radau IIA
+  - kernel compression
+  - residual bounds
+  - time averages
 authors:
   - family-names: Maiale
     given-names: Francesco Paolo

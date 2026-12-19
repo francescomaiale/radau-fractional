@@ -43,8 +43,46 @@ target_compile_options(radau_fractional PRIVATE -std=f2008 -ffree-line-length-no
 target_link_libraries(radau_fractional PUBLIC "${FFTW3_LIBRARY}")
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  add_executable(diffusion_example examples/diffusion_problem.f90 "examples/${RADAU_VARIANT}.f90")
-  target_link_libraries(diffusion_example PRIVATE radau_fractional)
+  add_library(diffusion_problem STATIC examples/diffusion_problem.f90)
+  target_link_libraries(diffusion_problem PUBLIC radau_fractional)
+  add_executable(diffusion_example "examples/${RADAU_VARIANT}.f90")
+  target_link_libraries(diffusion_example PRIVATE diffusion_problem)
   enable_testing()
   add_test(NAME fractional_diffusion_mode COMMAND diffusion_example)
+
+  add_executable(test_kernel tests/test_kernel.f90)
+  target_link_libraries(test_kernel PRIVATE radau_fractional)
+  add_test(NAME kernel_diagnostics_reset COMMAND test_kernel)
+  if(RADAU_VARIANT STREQUAL "dirichlet")
+    add_executable(test_dst tests/test_dst.f90)
+    target_link_libraries(test_dst PRIVATE radau_fractional)
+    add_test(NAME transform_guards COMMAND test_dst)
+
+    add_executable(test_stencil tests/test_stencil.f90)
+    target_link_libraries(test_stencil PRIVATE radau_fractional)
+    add_test(NAME stencil_and_boundary COMMAND test_stencil)
+
+    add_executable(test_observation tests/test_observation.f90)
+    target_link_libraries(test_observation PRIVATE diffusion_problem)
+    add_test(NAME stage_observation COMMAND test_observation)
+    set_tests_properties(stage_observation PROPERTIES ENVIRONMENT "FAST_STAGE_MODE=0")
+
+    add_executable(test_newton tests/test_newton.f90)
+    target_link_libraries(test_newton PRIVATE diffusion_problem)
+    foreach(route RANGE 0 1)
+      add_test(NAME cubic_reaction_${route} COMMAND test_newton)
+      set_tests_properties(cubic_reaction_${route} PROPERTIES
+        ENVIRONMENT "RADAU_SEMI_RANK3=${route};FAST_STAGE_MODE=0")
+    endforeach()
+  endif()
+
+  add_executable(serial_grid tests/serial_grid.F90)
+  target_link_libraries(serial_grid PRIVATE diffusion_problem)
+  string(TOUPPER "${RADAU_VARIANT}" variant_macro)
+  target_compile_definitions(serial_grid PRIVATE TEST_${variant_macro})
+  foreach(mode RANGE 0 4)
+    add_test(NAME serial_grid_${mode} COMMAND "${CMAKE_COMMAND}"
+      "-DPROGRAM=$<TARGET_FILE:serial_grid>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/serial_grid.cmake")
+    set_tests_properties(serial_grid_${mode} PROPERTIES ENVIRONMENT "FAST_STAGE_MODE=${mode}")
+  endforeach()
 endif()

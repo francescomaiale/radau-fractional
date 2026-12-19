@@ -26,7 +26,10 @@ program dirichlet_diffusion
     options%bound_rank3 = .true.
     options%bound_tau_l = 3
     options%validated_trajectory_bound = .true.
-    call radau5_2d_integrate_variable(solver, diffusion, zero_source, options, stats, info, validated=bound)
+    call radau5_2d_integrate_variable(solver, diffusion, zero_source, options, stats, info, validated=bound, &
+        observation_weights=initial/sum(initial**2))
+    if (.not. stats%stage_integral_valid) error stop 'no observation'
+    write(*,'(a,es16.8)') 'Integral of the modal amplitude: ', stats%stage_integral
 
     lambda = 8.0_dp * (sin(pi / (2*(n+1))) / solver%dx)**2
     call check_solution(solver, initial, lambda, stats, info)

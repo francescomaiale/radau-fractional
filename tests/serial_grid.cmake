@@ -1,0 +1,22 @@
+# Fresh and serial executions use exactly the same binary and solver mode.
+function(observe result_var)
+  execute_process(COMMAND "${PROGRAM}" ${ARGN}
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE diagnostics)
+  if(NOT status STREQUAL "0" OR NOT output MATCHES "Accepted steps:")
+    message(FATAL_ERROR "Grid sequence ${ARGN} failed (${status})\n${diagnostics}")
+  endif()
+  set(${result_var} "${output}" PARENT_SCOPE)
+endfunction()
+
+set(order 1 2 3 4 5 3 1)
+foreach(case RANGE 1 5)
+  observe(fresh_${case} ${case})
+endforeach()
+set(expected "")
+foreach(case IN LISTS order)
+  string(APPEND expected "${fresh_${case}}")
+endforeach()
+observe(actual ${order})
+if(NOT actual STREQUAL expected)
+  message(FATAL_ERROR "Serial results differ from fresh processes for grids ${order}")
+endif()

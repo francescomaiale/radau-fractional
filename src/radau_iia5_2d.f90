@@ -26,6 +26,7 @@
 !======================================================================
 module radau_iia5_2d
     use precision_mod
+    use radau_certificate_kernels, only: certificate_squares, certificate_add_square, r3_pass1, r3_pass2
     use radau_run_witness, only: RadauAcceptedRunWitness2D, &
         RADAU_WITNESS_SUCCESS, RADAU_WITNESS_BAD_INPUT, &
         RADAU_WITNESS_ALLOCATION_FAILURE, RADAU_WITNESS_BYTE_CAP_EXCEEDED, &
@@ -93,14 +94,19 @@ module radau_iia5_2d
     ! v25: sharp endpoint multiplier for dissipative L (Proposition 4.3): C_*^2 is the larger real root of
     ! 39204c^4-59049c^3+401328c^2-1352800c+970000.
     real(dp), parameter, public :: C_STAR_DISSIPATIVE = 1.4028363748363382_dp
+    ! Conservative constants for exact discrete errors (positive kernels,
+    ! dissipative stage differences). These do not estimate a computed defect.
+    ! One step, including the distinction between recovered and trial stages.
+    real(dp), parameter, public :: C_MONOTONE_ENDPOINT = 1.44576496319_dp
+    real(dp), parameter, public :: C_MONOTONE_RECOVERED = 1.11895702045_dp
+    real(dp), parameter, public :: C_MONOTONE_TRIAL = 1.28989794856_dp
+    ! A prescribed run, time mean and full stage RMS respectively.
+    real(dp), parameter, public :: C_MONOTONE_MEAN = 1.66238380367_dp
+    real(dp), parameter, public :: C_MONOTONE_STAGES = 2.32215053453_dp
     real(dp), parameter :: DD(3) = [ -(13.0_dp+7.0_dp*sq6)/3.0_dp, &
                                      (-13.0_dp+7.0_dp*sq6)/3.0_dp, &
                                      -1.0_dp/3.0_dp ]
 
-    ! Certificate reductions keep extreme squares in separately scaled binary64 bins.
-    type :: certificate_squares
-        real(dp) :: small = 0.0_dp, ordinary = 0.0_dp, large = 0.0_dp
-    end type certificate_squares
 
     type, public :: Radau2DOptions
         real(dp) :: rtol = 1.0e-6_dp
@@ -445,7 +451,23 @@ module radau_iia5_2d
         integer :: validated_subnormal_attempts = 0
         integer :: validated_steps = 0
         real(dp) :: validated_bound = 0.0_dp
+        ! Optional integral of a linear spatial observation on the committed
+        ! prefix of this call. No history capacity or solver state is used.
+        integer :: observed_steps = 0
+        real(dp) :: stage_duration = 0.0_dp
+        real(dp) :: stage_integral = 0.0_dp
+        real(dp) :: stage_mean = 0.0_dp
+        logical :: stage_integral_valid = .false.
     end type Radau2DStats
+
+    ! A local pointer borrows the caller's weights or a transformed work
+    ! field only during integration. Never saved in a persistent workspace.
+    type :: StageObservation
+        real(dp), pointer :: weights(:,:) => null()
+        real(dp) :: trial(3) = 0.0_dp, trial_low(3) = 0.0_dp
+        real(dp) :: integral = 0.0_dp, integral_low = 0.0_dp
+        real(dp) :: duration = 0.0_dp, duration_low = 0.0_dp
+    end type StageObservation
 
     ! v33 prototype (validated_trajectory_bound): the running validated trajectory bound of one certified run, owned
     ! by the caller and passed to every integrator call of the run; RadauValidatedBound() starts a run. After the
@@ -493,6 +515,8 @@ module radau_iia5_2d
         logical :: semilinear_capacity = .false.
         integer :: adi_restart_capacity = 0
         integer(int64) :: allocation_generation = 0_int64
+        ! Only the lean rank-3 integrator exchanges these slots. Reset at each entry.
+        integer :: accepted_slot = 1
         real(dp), allocatable :: zbank(:,:,:,:)
         real(dp), allocatable :: fieldbank(:,:,:)
         real(dp), allocatable :: fstage(:,:,:)
@@ -1153,19 +1177,17 @@ contains
         end do
     end subroutine weighted_sum_p
 
-    subroutine scaled_nonlinear_residual(residual,iterate,base,value,info)
-        real(dp), intent(in) :: residual(:,:,:), iterate(:,:,:), base(:,:,:)
-        real(dp), intent(out) :: value
+    ! Private to solve_semilinear_reduced_newton. A successful call to
+    ! form_semilinear_reduced_residual checks residual, iterate and base
+    ! for finiteness. Reuse the two maxima until the next trial replaces them.
+    subroutine scaled_nonlinear_residual(residual,iterate,scale_base,value,raw,scale_iterate,info)
+        real(dp), intent(in) :: residual(:,:,:), iterate(:,:,:), scale_base
+        real(dp), intent(out) :: value, raw, scale_iterate
         integer, intent(out) :: info
-        real(dp) :: scale
-
         info = 1
-        value = huge(1.0_dp)
-        if (.not. all(ieee_is_finite(residual)) .or. &
-            .not. all(ieee_is_finite(iterate)) .or. &
-            .not. all(ieee_is_finite(base))) return
-        scale = max(1.0_dp,maxval(abs(iterate)),maxval(abs(base)))
-        value = maxval(abs(residual))/scale
+        raw = maxval(abs(residual))
+        scale_iterate = max(1.0_dp,maxval(abs(iterate)))
+        value = raw/max(scale_iterate,scale_base)
         if (.not. ieee_is_finite(value)) return
         info = 0
     end subroutine scaled_nonlinear_residual
@@ -1232,14 +1254,15 @@ contains
             end do
         end do
 
-        residual = iterate-base
-        do a = 1, 3
-            do b = 1, 3
-                do j = 1, solver%Ny
-                    do i = 1, solver%Nx
-                        residual(a,i,j) = residual(a,i,j)- &
-                            theta_reaction*coupling_reaction(a,b)*gstage(b,i,j)
-                    end do
+        ! Keep each subtraction in increasing column order. Each grid point
+        ! holds its three stages contiguously, so update them together.
+        do j = 1, solver%Ny
+            do i = 1, solver%Nx
+                do a = 1, 3
+                    residual(a,i,j) = (((iterate(a,i,j)-base(a,i,j)) &
+                        - (theta_reaction*coupling_reaction(a,1))*gstage(1,i,j)) &
+                        - (theta_reaction*coupling_reaction(a,2))*gstage(2,i,j)) &
+                        - (theta_reaction*coupling_reaction(a,3))*gstage(3,i,j)
                 end do
             end do
         end do
@@ -1255,9 +1278,9 @@ contains
                 info = 3
                 return
             end if
-            do a = 1, 3
-                do j = 1, solver%Ny
-                    do i = 1, solver%Nx
+            do j = 1, solver%Ny
+                do i = 1, solver%Nx
+                    do a = 1, 3
                         residual(a,i,j) = residual(a,i,j)- &
                             theta_linear*coupling_linear(a,b)*lwork(i,j)
                     end do
@@ -1299,7 +1322,7 @@ contains
         real(dp) :: residual_norm, previous_norm, initial_norm, target
         real(dp) :: forcing, ratio, rhs_norm, damping, trial_norm
         real(dp) :: correction_norm, previous_correction_norm, contraction
-        real(dp) :: remaining_correction, scale_iterate
+        real(dp) :: remaining_correction, scale_iterate, scale_base, raw_correction, scale_old
         integer :: k, backtrack, ierr
         logical :: accepted_trial, correction_small
 
@@ -1322,14 +1345,18 @@ contains
             info = ierr
             return
         end if
-        call scaled_nonlinear_residual(residual,iterate,base,residual_norm,ierr)
+        ! Base and incoming field are immutable throughout this solve.
+        scale_base = maxval(abs(base))
+        scale_old = 1.0_dp
+        if (nl_options%newton_linear_policy == 1) scale_old = max(1.0_dp,maxval(abs(uold)))
+        call scaled_nonlinear_residual(residual,iterate,scale_base,residual_norm,rhs_norm,scale_iterate,ierr)
         if (ierr /= 0) return
         target = max(nl_options%newton_atol,min(nl_options%newton_rtol, &
             0.1_dp*options%stage_residual_tol,0.1_dp*options%rtol))
         if (.not. ieee_is_finite(target) .or. target <= 0.0_dp) return
         if (use_start) then
             ! Keep the predictor only if its residual is below the zero start's (max norm, unscaled).
-            raw_zero = maxval(abs(residual))
+            raw_zero = rhs_norm
             iterate = correction
             call form_semilinear_reduced_residual(solver,base_op,reaction,t,h, &
                 theta_linear,coupling_linear,theta_reaction,coupling_reaction, &
@@ -1339,11 +1366,9 @@ contains
                 return
             end if
             raw_start = huge(1.0_dp)
-            if (ierr == 0) then
-                if (all(ieee_is_finite(residual))) raw_start = maxval(abs(residual))
-            end if
+            if (ierr == 0) raw_start = maxval(abs(residual))
             if (raw_start < raw_zero) then
-                call scaled_nonlinear_residual(residual,iterate,base,residual_norm,ierr)
+                call scaled_nonlinear_residual(residual,iterate,scale_base,residual_norm,rhs_norm,scale_iterate,ierr)
                 if (ierr /= 0) return
                 stats%nonlinear_predictor_starts = stats%nonlinear_predictor_starts+1
             else
@@ -1355,7 +1380,7 @@ contains
                     info = ierr
                     return
                 end if
-                call scaled_nonlinear_residual(residual,iterate,base,residual_norm,ierr)
+                call scaled_nonlinear_residual(residual,iterate,scale_base,residual_norm,rhs_norm,scale_iterate,ierr)
                 if (ierr /= 0) return
             end if
             correction = 0.0_dp
@@ -1382,7 +1407,7 @@ contains
             if (.not. ieee_is_finite(forcing)) return
 
             residual = -residual
-            rhs_norm = maxval(abs(residual))
+            ! Negation leaves the raw maximum norm unchanged.
             if (.not. ieee_is_finite(rhs_norm)) return
             correction = 0.0_dp
             linear_options = SpatialSolveOptions()
@@ -1396,8 +1421,8 @@ contains
                 ! stages rebuilt from the memory differ from Newton's by h*A_R*r, and the check allows
                 ! 0.1*stage_residual_tol*max(1,|u|) of it.
                 linear_options%rtol = 0.5_dp*forcing
-                linear_options%atol = 0.1_dp*min(target*max(1.0_dp,maxval(abs(iterate)),maxval(abs(base))), &
-                    0.1_dp*options%stage_residual_tol*max(1.0_dp,maxval(abs(uold)))/ &
+                linear_options%atol = 0.1_dp*min(target*max(scale_iterate,scale_base), &
+                    0.1_dp*options%stage_residual_tol*scale_old/ &
                     (h*maxval(sum(abs(AR),dim=2))))
             end if
             linear_options%max_iterations = options%linear_max_iterations
@@ -1421,8 +1446,8 @@ contains
             end if
             if (.not. all(ieee_is_finite(correction))) return
 
-            scale_iterate = max(1.0_dp,maxval(abs(iterate)))
-            correction_norm = maxval(abs(correction))/scale_iterate
+            raw_correction = maxval(abs(correction))
+            correction_norm = raw_correction/scale_iterate
             if (.not. ieee_is_finite(correction_norm)) return
             ! A wildly amplified frozen-Jacobian correction is a useful
             ! divergence signal even though the subsequent Armijo test makes
@@ -1431,7 +1456,7 @@ contains
             if (nl_options%newton_divergence_scale == 1) then
                 ! Scale the correction like the residual, so that a large but ordinary first correction
                 ! from the zero start (singular data at t = 0) is not taken for divergence.
-                divergence_norm = maxval(abs(correction))/max(scale_iterate,maxval(abs(base)))
+                divergence_norm = raw_correction/max(scale_iterate,scale_base)
             end if
             if (divergence_norm > nl_options%divergence_factor* &
                 max(target,initial_norm)) then
@@ -1463,7 +1488,9 @@ contains
                     info = ierr
                     return
                 end if
-                call scaled_nonlinear_residual(residual,iterate,base,trial_norm,ierr)
+                ! Trial maxima are consumed only on acceptance. Every retry
+                ! evaluates the residual and both maxima again.
+                call scaled_nonlinear_residual(residual,iterate,scale_base,trial_norm,rhs_norm,scale_iterate,ierr)
                 if (ierr /= 0) then
                     iterate = iterate-damping*correction
                 else if (trial_norm <= target .or. &
@@ -2245,9 +2272,10 @@ contains
         retry = .true.
     end subroutine rejected_step_proposal
 
-    subroutine attempt_subdiff(solver, h, stage_residual, info, workspace, &
+    subroutine attempt_subdiff(obs,solver, h, stage_residual, info, workspace, &
                                measure_certificate, stage_value_residual, &
                                endpoint_mismatch)
+        type(StageObservation), intent(inout) :: obs
         type(FracPDESolver2D), intent(in) :: solver
         real(dp), intent(in) :: h
         real(dp), intent(out) :: stage_residual
@@ -2273,6 +2301,8 @@ contains
         stage_residual = huge(1.0_dp)
         stage_value_residual = 0.0_dp
         endpoint_mismatch = 0.0_dp
+        obs%trial = 0.0_dp
+        obs%trial_low = 0.0_dp
         if (.not. ieee_is_finite(h) .or. h <= 0.0_dp) then
             info = 3
             return
@@ -2459,6 +2489,8 @@ contains
                         end if
                     end do
                 end do
+                if (associated(obs%weights)) &
+                    call observation_add(obs%trial,obs%trial_low,obs%weights(i,j)*ustage_vector)
                 do l = 1, solver%n_exp
                     expected_vector = 0.0_dp
                     do s = 1, 3
@@ -2844,9 +2876,10 @@ contains
         info = RADAU_SUCCESS
     end subroutine radau5_stage_feedback_budget
 
-    subroutine attempt_subdiff_physical_controlled(solver, operator_kind, options, h, &
+    subroutine attempt_subdiff_physical_controlled(obs,solver, operator_kind, options, h, &
             block_iterations, estimator_iterations, stage_residual, info, workspace, stats, &
             stage_value_residual, endpoint_mismatch, diffusion, general_op)
+        type(StageObservation), intent(inout) :: obs
         type(FracPDESolver2D), intent(in) :: solver
         integer, intent(in) :: operator_kind
         type(Radau2DOptions), intent(in) :: options
@@ -2899,7 +2932,7 @@ contains
             stats%stage_accuracy_trials = stats%stage_accuracy_trials+1
             if (trial > 0) stats%stage_accuracy_retries = stats%stage_accuracy_retries+1
             ! STAGE_ACCURACY_TRIAL_BEGIN: accepted u/z and h are unchanged.
-            call attempt_subdiff_physical(solver,operator_kind,options,h, &
+            call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                 block_work,estimator_work,stage_residual,info,workspace,stats,.false., &
                 stage_value_residual,endpoint_mismatch,diffusion,general_op, &
                 stage_budget_cap=norm_budget,accuracy=trial_result)
@@ -2991,6 +3024,58 @@ contains
         e = (a-(s-bv))+(b-bv)
     end subroutine two_sum_binary64
 
+    pure elemental subroutine observation_add(total,low,term)
+        real(dp), intent(inout) :: total,low
+        real(dp), intent(in) :: term
+        real(dp) :: next,error
+        call two_sum_binary64(total,term,next,error)
+        total = next
+        low = low+error
+    end subroutine observation_add
+
+    subroutine observe_stages(obs,stages)
+        ! All three recovered fields are still live. Each accuracy retry
+        ! replaces the previous trial, including its rounding correction.
+        type(StageObservation), intent(inout) :: obs
+        real(dp), intent(in) :: stages(:,:,:)
+        integer :: i,j
+        obs%trial = 0.0_dp
+        obs%trial_low = 0.0_dp
+        do j = 1, size(stages,3)
+            do i = 1, size(stages,2)
+                if (obs%weights(i,j) == 0.0_dp) cycle
+                call observation_add(obs%trial,obs%trial_low,obs%weights(i,j)*stages(:,i,j))
+            end do
+        end do
+    end subroutine observe_stages
+
+    subroutine accept_observation(obs,h)
+        type(StageObservation), intent(inout) :: obs
+        real(dp), intent(in) :: h
+        integer :: s
+        do s = 1, 3
+            call observation_add(obs%integral,obs%integral_low,h*bR(s)*(obs%trial(s)+obs%trial_low(s)))
+        end do
+        call observation_add(obs%duration,obs%duration_low,h)
+    end subroutine accept_observation
+
+    subroutine report_observation(obs,stats)
+        type(StageObservation), intent(in) :: obs
+        type(Radau2DStats), intent(inout) :: stats
+        real(dp) :: integral,duration,average
+        integral = obs%integral+obs%integral_low
+        duration = obs%duration+obs%duration_low
+        if (.not. ieee_is_finite(integral) .or. .not. ieee_is_finite(duration)) return
+        if (duration <= 0.0_dp) return
+        average = integral/duration
+        if (.not. ieee_is_finite(average)) return
+        stats%observed_steps = stats%accepted_steps
+        stats%stage_duration = duration
+        stats%stage_integral = integral
+        stats%stage_mean = average
+        stats%stage_integral_valid = .true.
+    end subroutine report_observation
+
     pure subroutine dd_add_product(hi, lo, a, b)
         ! (hi,lo) <- (hi,lo)+a*b in double-double arithmetic.
         real(dp), intent(inout) :: hi, lo
@@ -3016,7 +3101,7 @@ contains
         if (st == 0 .and. n > 0) read(v, *, iostat=ios) lever_warm
     end subroutine lever_init
 
-    subroutine attempt_subdiff_physical(solver, operator_kind, options, h, &
+    subroutine attempt_subdiff_physical(obs,solver, operator_kind, options, h, &
                                          block_iterations, estimator_iterations, &
                                          stage_residual, info, workspace, stats, &
                                          measure_certificate, stage_value_residual, &
@@ -3024,6 +3109,7 @@ contains
                                          witness_stage, stage_budget_cap, accuracy, &
                                          acceptance_bound, acceptance_parts, &
                                          acceptance_endpoint_mismatch)
+        type(StageObservation), intent(inout) :: obs
         type(FracPDESolver2D), intent(in) :: solver
         integer, intent(in) :: operator_kind
         type(Radau2DOptions), intent(in) :: options
@@ -3183,8 +3269,8 @@ contains
         unew => workspace%fieldbank(:,:,3)
         eu => workspace%fieldbank(:,:,4)
         fstage => workspace%fstage
-        zold => workspace%zbank(:,:,:,1)
-        znew => workspace%zbank(:,:,:,2)
+        zold => workspace%zbank(:,:,:,workspace%accepted_slot)
+        znew => workspace%zbank(:,:,:,3-workspace%accepted_slot)
         ez => workspace%zbank(:,:,:,3)
         rmem => workspace%rmem
         ramem => workspace%ramem
@@ -3437,64 +3523,9 @@ contains
             r3_delta_sq = certificate_squares()
             r3_k0_sq = certificate_squares()
             if (.not. skip_ind) then
-            do j = 1, solver%Ny
-                do i = 1, solver%Nx
-                    r3_a1 = 0.0_dp
-                    r3_a2 = 0.0_dp
-                    r3_a3 = 0.0_dp
-                    r3_s1a = 0.0_dp
-                    r3_s2a = 0.0_dp
-                    r3_s3a = 0.0_dp
-                    r3_aq = 0.0_dp
-                    r3_ac = 0.0_dp
-                    r3_ab = 0.0_dp
-                    do r3_l0 = 1, r3_m, r3_b
-                        r3_l1 = min(r3_l0+r3_b-1,r3_m)
-                        r3_pd1 = 0.0_dp
-                        r3_pd2 = 0.0_dp
-                        r3_pd3 = 0.0_dp
-                        r3_ps1 = 0.0_dp
-                        r3_ps2 = 0.0_dp
-                        r3_ps3 = 0.0_dp
-                        r3_pc = 0.0_dp
-                        do l = r3_l0, r3_l1
-                            r3_zl = zold(l,i,j)
-                            r3_pd1 = r3_pd1+r3_p(1,l)*r3_zl
-                            r3_pd2 = r3_pd2+r3_p(2,l)*r3_zl
-                            r3_pd3 = r3_pd3+r3_p(3,l)*r3_zl
-                            r3_ps1 = r3_ps1+r3_s(1,l)*r3_zl
-                            r3_ps2 = r3_ps2+r3_s(2,l)*r3_zl
-                            r3_ps3 = r3_ps3+r3_s(3,l)*r3_zl
-                            r3_pc = r3_pc+solver%c_coef(l)*r3_zl
-                            r3_aq = r3_aq+r3_om(l)*r3_zl
-                            r3_ab = r3_ab+solver%c_coef(l)*abs(r3_zl)
-                            call certificate_add_square(r3_z_sq(l),r3_zl)
-                        end do
-                        r3_a1 = r3_a1+r3_pd1
-                        r3_a2 = r3_a2+r3_pd2
-                        r3_a3 = r3_a3+r3_pd3
-                        r3_s1a = r3_s1a+r3_ps1
-                        r3_s2a = r3_s2a+r3_ps2
-                        r3_s3a = r3_s3a+r3_ps3
-                        r3_ac = r3_ac+r3_pc
-                    end do
-                    r3_w = luold(i,j)+fstage(2:4,i,j)
-                    stage_a(1,i,j) = (r3_pm(1,1)*r3_w(1)+r3_pm(1,2)*r3_w(2)+r3_pm(1,3)*r3_w(3))-r3_a1
-                    stage_a(2,i,j) = (r3_pm(2,1)*r3_w(1)+r3_pm(2,2)*r3_w(2)+r3_pm(2,3)*r3_w(3))-r3_a2
-                    stage_a(3,i,j) = (r3_pm(3,1)*r3_w(1)+r3_pm(3,2)*r3_w(2)+r3_pm(3,3)*r3_w(3))-r3_a3
-                    r3_store(1,i,j) = r3_s1a
-                    r3_store(2,i,j) = r3_s2a
-                    r3_store(3,i,j) = r3_s3a
-                    r3_store(4,i,j) = r3_ab
-                    qfield(i,j) = r3_aq
-                    r3_uc = r3_ac+u0(i,j)
-                    r3_dhat = r3_uc-uold(i,j)
-                    call certificate_add_square(r3_delta_sq,abs(r3_dhat)/(1.0_dp-r3_u)+r3_g1*abs(r3_uc)+ &
-                        r3_gmb*r3_ab+r3_tiny)
-                    r3_v = matmul(r3_k0,abs(r3_w))+r3_tiny
-                    call certificate_add_square(r3_k0_sq,r3_v)
-                end do
-            end do
+                call r3_pass1(solver%Nx,solver%Ny,r3_m,r3_b,zold,r3_p,r3_s,r3_om,solver%c_coef, &
+                    luold,fstage,u0,uold,r3_pm,r3_k0,r3_u,r3_g1,r3_gmb,r3_tiny,stage_a,r3_store,qfield, &
+                    r3_z_sq,r3_delta_sq,r3_k0_sq)
             else
             ! v31 (BOUND_SKIP_INDICATOR): the same pass without the bound inputs (sum_l c_l|z_l|, ||z_l||^2, u_c and
             ! the pointwise terms of parts 2 and 3); the kept sums are formed by the same statements in the same order.
@@ -3946,35 +3977,9 @@ contains
             r3_e_sq = certificate_squares()
             r3_eta_sq = certificate_squares()
             if (.not. skip_ind) then
-            do j = 1, solver%Ny
-                do i = 1, solver%Nx
-                    r3_w = luold(i,j)+fstage(2:4,i,j)+h*stage_a(:,i,j)
-                    do l = 1, r3_m
-                        znew(l,i,j) = r3_rho(l)*zold(l,i,j)+(r3_beta(l,1)*r3_w(1)+r3_beta(l,2)*r3_w(2)+ &
-                            r3_beta(l,3)*r3_w(3))
-                    end do
-                    do a = 1, 3
-                        r3_gw(a) = r3_g(a,1)*r3_w(1)+r3_g(a,2)*r3_w(2)+r3_g(a,3)*r3_w(3)
-                        r3_uh(a) = (r3_store(a,i,j)+r3_gw(a))+u0(i,j)
-                    end do
-                    stage_b(:,i,j) = r3_uh
-                    unew(i,j) = r3_uh(3)
-                    qfield(i,j) = qfield(i,j)+sigma_err*(luold(i,j)+fstage(1,i,j))+ &
-                        (r3_theta(1)*r3_w(1)+r3_theta(2)*r3_w(2)+r3_theta(3)*r3_w(3))
-                    do a = 1, 3
-                        r3_v(a) = r3_g2*(abs(luold(i,j))+abs(fstage(1+a,i,j))+h*abs(stage_a(a,i,j)))+r3_tiny
-                    end do
-                    call certificate_add_square(r3_e_sq,r3_v)
-                    r3_s1 = r3_store(4,i,j)
-                    do a = 1, 3
-                        r3_v(a) = r3_g1*abs(r3_uh(a))+(r3_gb3*r3_ks(a)+r3_kes(a))*r3_s1+ &
-                            (r3_gb3*abs(r3_g(a,1))+r3_eg(a,1))*abs(r3_w(1))+ &
-                            (r3_gb3*abs(r3_g(a,2))+r3_eg(a,2))*abs(r3_w(2))+ &
-                            (r3_gb3*abs(r3_g(a,3))+r3_eg(a,3))*abs(r3_w(3))+r3_tiny
-                    end do
-                    call certificate_add_square(r3_eta_sq,r3_v)
-                end do
-            end do
+                call r3_pass2(solver%Nx,solver%Ny,r3_m,h,zold,znew,r3_rho,r3_beta,luold,fstage,stage_a, &
+                    r3_store,u0,r3_g,sigma_err,r3_theta,r3_g1,r3_g2,r3_gb3,r3_ks,r3_kes,r3_eg,r3_tiny, &
+                    stage_b,unew,qfield,r3_e_sq,r3_eta_sq)
             else
             ! v31 (BOUND_SKIP_INDICATOR): the same pass without the pointwise bounds of parts 4 and 6.
             do j = 1, solver%Ny
@@ -4087,6 +4092,7 @@ contains
             info = 3
             goto 900
         end if
+        if (associated(obs%weights)) call observe_stages(obs,stage_b)
         if (skip_ind) then
             ! v31 (BOUND_SKIP_INDICATOR): no indicator; radau5_2d_integrate_variable accepts on the attempt alone.
             acceptance_bound = 0.0_dp
@@ -4606,6 +4612,7 @@ contains
         end if
     end subroutine attempt_subdiff_physical
 
+
     subroutine attempt_diffwave_physical(solver, operator_kind, options, h, &
                                           block_iterations, estimator_iterations, &
                                           stage_residual, info, workspace, diffusion, general_op)
@@ -5023,8 +5030,9 @@ contains
     end function rl_semi_mode
 
     ! v36: the semilinear rank-3 route (campaign/restore_lead/LEMMA.md); v35's attempt_subdiff_semilinear below is unchanged
-    subroutine attempt_subdiff_semilinear_rank3(solver,base_op,reaction,options,nl_options, &
+    subroutine attempt_subdiff_semilinear_rank3(obs,solver,base_op,reaction,options,nl_options, &
                                            t,h,stage_residual,info,workspace,stats)
+        type(StageObservation), intent(inout) :: obs
         type(FracPDESolver2D), intent(in) :: solver
         type(GeneralOperator2D), intent(in) :: base_op
         class(NonlinearReaction2D), intent(inout) :: reaction
@@ -5457,6 +5465,8 @@ contains
             end if
         end if
 
+        if (associated(obs%weights)) call observe_stages(obs,correction)
+
         ! Independently substitute every original nonlinear memory-stage
         ! equation.  Re-evaluating G also catches a stateful/non-deterministic
         ! callback before a candidate can be accepted.
@@ -5675,8 +5685,9 @@ contains
         end if
     end subroutine attempt_subdiff_semilinear_rank3
 
-    subroutine attempt_subdiff_semilinear(solver,base_op,reaction,options,nl_options, &
+    subroutine attempt_subdiff_semilinear(obs,solver,base_op,reaction,options,nl_options, &
                                            t,h,stage_residual,info,workspace,stats)
+        type(StageObservation), intent(inout) :: obs
         type(FracPDESolver2D), intent(in) :: solver
         type(GeneralOperator2D), intent(in) :: base_op
         class(NonlinearReaction2D), intent(inout) :: reaction
@@ -5970,6 +5981,8 @@ contains
             info = 3
             goto 900
         end if
+
+        if (associated(obs%weights)) call observe_stages(obs,correction)
 
         ! Independently substitute every original nonlinear memory-stage
         ! equation.  Re-evaluating G also catches a stateful/non-deterministic
@@ -6697,7 +6710,7 @@ contains
     subroutine radau5_2d_integrate(solver, source, options, stats, info, &
                                    t_hist, h_hist, err_hist, n_hist, diffusion, workspace, &
                                    general_op,reaction,nonlinear_options,accepted_witness, &
-                                   validated,validated_hist)
+                                   validated,validated_hist,observation_weights)
         type(FracPDESolver2D), intent(inout) :: solver
         procedure(source_2d) :: source
         type(Radau2DOptions), intent(in) :: options
@@ -6715,6 +6728,10 @@ contains
         ! history arrays, per accepted step of this call [A_n, Xi_n, B after step n].
         type(RadauValidatedBound), intent(inout), optional :: validated
         real(dp), intent(out), optional :: validated_hist(:,:)
+        real(dp), intent(in), optional, target :: observation_weights(:,:)
+
+        type(StageObservation) :: obs
+        real(dp), pointer, contiguous :: error_scratch(:,:)
 
         real(dp), pointer, contiguous :: zhat(:,:,:), zcand(:,:,:), ez(:,:,:)
         real(dp), pointer, contiguous :: u0hat(:,:), u1hat(:,:), uhat(:,:), ucand(:,:), eu(:,:)
@@ -6775,6 +6792,17 @@ contains
         if (solver%startup_remainder_state) then
             info = RADAU_BAD_INPUT
             return
+        end if
+        if (present(observation_weights)) then
+            if (solver%alpha_val >= 1.0_dp .or. &
+                any(shape(observation_weights) /= [solver%Nx,solver%Ny])) then
+                info = RADAU_BAD_INPUT
+                return
+            end if
+            if (.not. all(ieee_is_finite(observation_weights))) then
+                info = RADAU_BAD_INPUT
+                return
+            end if
         end if
         variable_diffusion = present(diffusion)
         general_operator_path = present(general_op)
@@ -7262,6 +7290,7 @@ contains
                 return
             end if
         end if
+        active_workspace%accepted_slot = 1
         zhat => active_workspace%zbank(:,:,:,1)
         zcand => active_workspace%zbank(:,:,:,2)
         ez => active_workspace%zbank(:,:,:,3)
@@ -7272,6 +7301,7 @@ contains
         eu => active_workspace%fieldbank(:,:,4)
         f => active_workspace%fieldbank(:,:,5)
         fhat => active_workspace%fstage
+        error_scratch => active_workspace%scalarbank(:,:,2)
         if (physical_operator) then
             nullify(tmp,field,fieldhat)
         else
@@ -7393,6 +7423,23 @@ contains
         if (.not. entry_ok) then
             info = RADAU_BAD_INPUT
             return
+        end if
+
+        if (present(observation_weights)) then
+            if (physical_operator) then
+                obs%weights => observation_weights
+            else
+                ! The orthonormal transform preserves the spatial dot product.
+                ! Reserve FIELD until the exit transform. The error estimator
+                ! borrows the dead source buffer F in its place.
+                error_scratch => f
+                call dst2_real_out_of_place(solver%dst_plan,observation_weights,field,tmp,transform_info)
+                if (transform_info /= DST_SUCCESS .or. .not. all(ieee_is_finite(field))) then
+                    info = RADAU_BAD_INPUT
+                    return
+                end if
+                obs%weights => field
+            end if
         end if
 
         if (witness_enabled) then
@@ -7572,10 +7619,10 @@ contains
                 if (nonlinear_path .and. solver%alpha_val < 1.0_dp) then
                     nonlinear_attempted = .true.
                     if (iand(rl_semi_mode(),1) /= 0 .and. .not. options%use_energy_guard) then
-                        call attempt_subdiff_semilinear_rank3(solver,general_op,reaction,options, &
+                        call attempt_subdiff_semilinear_rank3(obs,solver,general_op,reaction,options, &
                             nonlinear_options,t,h,stage_residual,ierr,active_workspace,stats)
                     else
-                        call attempt_subdiff_semilinear(solver,general_op,reaction,options, &
+                        call attempt_subdiff_semilinear(obs,solver,general_op,reaction,options, &
                             nonlinear_options,t,h,stage_residual,ierr,active_workspace,stats)
                     end if
                 else if (nonlinear_path) then
@@ -7584,20 +7631,20 @@ contains
                         nonlinear_options,t,h,stage_residual,ierr,active_workspace,stats)
                 else if (physical_operator .and. solver%alpha_val < 1.0_dp) then
                     if (stage_accuracy_path) then
-                        call attempt_subdiff_physical_controlled(solver,operator_kind,options,h, &
+                        call attempt_subdiff_physical_controlled(obs,solver,operator_kind,options,h, &
                             block_iterations,estimator_iterations,stage_residual,ierr, &
                             active_workspace,stats,certificate_stage_value_residual, &
                             certificate_endpoint_mismatch,diffusion,general_op)
                     else if (variable_diffusion) then
                         if (witness_enabled) then
-                            call attempt_subdiff_physical(solver,operator_kind,options,h, &
+                            call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                                 block_iterations,estimator_iterations,stage_residual,ierr, &
                                 active_workspace,stats,certification_enabled, &
                                 certificate_stage_value_residual, &
                                 certificate_endpoint_mismatch,diffusion=diffusion, &
                                 witness_stage=witness_stage_candidate)
                         else if (bound_mode) then
-                            call attempt_subdiff_physical(solver,operator_kind,options,h, &
+                            call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                                 block_iterations,estimator_iterations,stage_residual,ierr, &
                                 active_workspace,stats,certification_enabled, &
                                 certificate_stage_value_residual, &
@@ -7606,7 +7653,7 @@ contains
                                 acceptance_parts=bound_parts_value, &
                                 acceptance_endpoint_mismatch=bound_endpoint_mismatch_value)
                         else
-                            call attempt_subdiff_physical(solver,operator_kind,options,h, &
+                            call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                                 block_iterations,estimator_iterations,stage_residual,ierr, &
                                 active_workspace,stats,certification_enabled, &
                                 certificate_stage_value_residual, &
@@ -7614,7 +7661,7 @@ contains
                         end if
                     else if (bound_mode) then
                         ! v25: general route, dissipative operator (checked at entry).
-                        call attempt_subdiff_physical(solver,operator_kind,options,h, &
+                        call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                             block_iterations,estimator_iterations,stage_residual,ierr, &
                             active_workspace,stats,certification_enabled, &
                             certificate_stage_value_residual, &
@@ -7623,7 +7670,7 @@ contains
                             acceptance_parts=bound_parts_value, &
                             acceptance_endpoint_mismatch=bound_endpoint_mismatch_value)
                     else
-                        call attempt_subdiff_physical(solver,operator_kind,options,h, &
+                        call attempt_subdiff_physical(obs,solver,operator_kind,options,h, &
                             block_iterations,estimator_iterations,stage_residual,ierr, &
                             active_workspace,stats,certification_enabled, &
                             certificate_stage_value_residual, &
@@ -7660,7 +7707,7 @@ contains
                             stats%estimator_spatial_iterations+estimator_iterations
                     end if
                 else if (solver%alpha_val < 1.0_dp) then
-                    call attempt_subdiff(solver,h,stage_residual,ierr,active_workspace, &
+                    call attempt_subdiff(obs,solver,h,stage_residual,ierr,active_workspace, &
                         certification_enabled,certificate_stage_value_residual, &
                         certificate_endpoint_mismatch)
                 else
@@ -7752,8 +7799,7 @@ contains
                 call block_error(solver,options,uhat,ucand,eu,zhat,zcand,ez, &
                     erru,errm,err_output,ierr, &
                     active_workspace%scalarbank(:,:,1), &
-                    active_workspace%scalarbank(:,:,2), &
-                    active_workspace%scalarbank(:,:,3))
+                    error_scratch,active_workspace%scalarbank(:,:,3))
                 end if
                 if (ierr == 0) then
                     err = err_output
@@ -7918,13 +7964,21 @@ contains
                         exit
                     end if
                 end if
-                do j = 1, solver%Ny
-                    do i = 1, solver%Nx
-                        do l = 1, solver%n_exp
-                            zhat(l,i,j) = zcand(l,i,j)
+                if (options%bound_rank3) then
+                    ! Rejection leaves both pointer associations unchanged. The next
+                    ! rank-3 attempt overwrites every candidate entry before reading it.
+                    active_workspace%accepted_slot = 3-active_workspace%accepted_slot
+                    zhat => active_workspace%zbank(:,:,:,active_workspace%accepted_slot)
+                    zcand => active_workspace%zbank(:,:,:,3-active_workspace%accepted_slot)
+                else
+                    do j = 1, solver%Ny
+                        do i = 1, solver%Nx
+                            do l = 1, solver%n_exp
+                                zhat(l,i,j) = zcand(l,i,j)
+                            end do
                         end do
                     end do
-                end do
+                end if
                 do j = 1, solver%Ny
                     do i = 1, solver%Nx
                         uhat(i,j) = ucand(i,j)
@@ -7932,6 +7986,7 @@ contains
                 end do
                 t = tnew
                 stats%accepted_steps = stats%accepted_steps + 1
+                if (associated(obs%weights)) call accept_observation(obs,h)
                 stats%h_min_accepted = min(stats%h_min_accepted,h)
                 stats%h_max_accepted = max(stats%h_max_accepted,h)
                 stats%h_mean_accepted = stats%h_mean_accepted+h
@@ -8027,6 +8082,7 @@ contains
         if (certification_enabled) then
             stats%certificate_terminal_time = t
         end if
+        nullify(obs%weights)
         exit_ok = .true.
         if (stats%accepted_steps == 0) then
             ! A completely unsuccessful call is exactly transactional: do
@@ -8131,6 +8187,7 @@ contains
             solver%t_current = t
             solver%z_arr = zcand
             solver%u_current_arr = ucand
+            if (present(observation_weights)) call report_observation(obs,stats)
             ! v33 prototype: the running bound is committed with the state it bounds.
             if (vt_on) validated = vt_run
         end if
@@ -8157,7 +8214,7 @@ contains
 
     subroutine radau5_2d_integrate_variable(solver, diffusion, source, options, &
                                             stats, info, t_hist, h_hist, err_hist, n_hist, &
-                                            workspace,accepted_witness,validated,validated_hist)
+                                            workspace,accepted_witness,validated,validated_hist,observation_weights)
         type(FracPDESolver2D), intent(inout) :: solver
         real(dp), intent(in), contiguous :: diffusion(:,:)
         procedure(source_2d) :: source
@@ -8171,27 +8228,16 @@ contains
         ! v33 prototype (validated_trajectory_bound): passed through (an absent one stays absent).
         type(RadauValidatedBound), intent(inout), optional :: validated
         real(dp), intent(out), optional :: validated_hist(:,:)
+        real(dp), intent(in), optional :: observation_weights(:,:)
 
-        if (present(workspace) .and. present(accepted_witness)) then
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,diffusion=diffusion,workspace=workspace, &
-                accepted_witness=accepted_witness,validated=validated,validated_hist=validated_hist)
-        else if (present(workspace)) then
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,diffusion=diffusion,workspace=workspace, &
-                validated=validated,validated_hist=validated_hist)
-        else if (present(accepted_witness)) then
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,diffusion=diffusion,accepted_witness=accepted_witness, &
-                validated=validated,validated_hist=validated_hist)
-        else
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,diffusion=diffusion,validated=validated,validated_hist=validated_hist)
-        end if
+        call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
+            err_hist,n_hist,workspace=workspace,observation_weights=observation_weights, &
+            diffusion=diffusion,accepted_witness=accepted_witness, &
+            validated=validated,validated_hist=validated_hist)
     end subroutine radau5_2d_integrate_variable
 
     subroutine radau5_2d_integrate_general(solver, op, source, options, stats, info, &
-                                           t_hist, h_hist, err_hist, n_hist, workspace)
+                                           t_hist, h_hist, err_hist, n_hist, workspace,observation_weights)
         type(FracPDESolver2D), intent(inout) :: solver
         type(GeneralOperator2D), intent(in) :: op
         procedure(source_2d) :: source
@@ -8201,18 +8247,15 @@ contains
         real(dp), intent(out), optional :: t_hist(:), h_hist(:), err_hist(:)
         integer, intent(out), optional :: n_hist
         type(Radau2DWorkspace), intent(inout), optional, target :: workspace
+        real(dp), intent(in), optional :: observation_weights(:,:)
 
-        if (present(workspace)) then
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                                     err_hist,n_hist,workspace=workspace,general_op=op)
-        else
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                                     err_hist,n_hist,general_op=op)
-        end if
+        call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
+            err_hist,n_hist,workspace=workspace,observation_weights=observation_weights, &
+            general_op=op)
     end subroutine radau5_2d_integrate_general
 
     subroutine radau5_2d_integrate_general_nonlinear(solver,op,reaction,source, &
-            options,nonlinear_options,stats,info,t_hist,h_hist,err_hist,n_hist,workspace)
+            options,nonlinear_options,stats,info,t_hist,h_hist,err_hist,n_hist,workspace,observation_weights)
         type(FracPDESolver2D), intent(inout) :: solver
         type(GeneralOperator2D), intent(in) :: op
         class(NonlinearReaction2D), intent(inout) :: reaction
@@ -8224,16 +8267,11 @@ contains
         real(dp), intent(out), optional :: t_hist(:), h_hist(:), err_hist(:)
         integer, intent(out), optional :: n_hist
         type(Radau2DWorkspace), intent(inout), optional, target :: workspace
+        real(dp), intent(in), optional :: observation_weights(:,:)
 
-        if (present(workspace)) then
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,workspace=workspace,general_op=op,reaction=reaction, &
-                nonlinear_options=nonlinear_options)
-        else
-            call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
-                err_hist,n_hist,general_op=op,reaction=reaction, &
-                nonlinear_options=nonlinear_options)
-        end if
+        call radau5_2d_integrate(solver,source,options,stats,info,t_hist,h_hist, &
+            err_hist,n_hist,workspace=workspace,observation_weights=observation_weights, &
+            general_op=op,reaction=reaction,nonlinear_options=nonlinear_options)
     end subroutine radau5_2d_integrate_general_nonlinear
 
     ! v28: the largest ratio**k <= h (k integer), at least hmin;
@@ -8339,23 +8377,6 @@ contains
         end if
     end subroutine r3_operator_lambda
 
-    ! For any nonzero binary64 x, the selected power-of-two rescaling is
-    ! exact and its square is normal. Even 2^63 inputs cannot overflow a bin:
-    ! the largest possible individual square in any bin is at most 2^900.
-    pure elemental subroutine certificate_add_square(q,x)
-        type(certificate_squares), intent(inout) :: q
-        real(dp), intent(in) :: x
-        real(dp) :: scaled
-        if (abs(x) < 2.0_dp**(-500)) then
-            scaled = x*2.0_dp**600
-            q%small = q%small+scaled*scaled
-        else if (abs(x) >= 2.0_dp**450) then
-            scaled = x*2.0_dp**(-600)
-            q%large = q%large+scaled*scaled
-        else
-            q%ordinary = q%ordinary+x*x
-        end if
-    end subroutine certificate_add_square
 
     pure function certificate_field_squares(x) result(q)
         real(dp), intent(in) :: x(:,:)

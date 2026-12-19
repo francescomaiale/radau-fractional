@@ -178,6 +178,9 @@ contains
         integer :: ns, k, r, p, m_new, i, envlen, envstat
         character(len=16) :: env
 
+        ! Reset even when the new call bypasses slow-mode reduction.
+        kernel_modes_uncompressed = 0
+        kernel_compression_maxrel = 0.0_dp
         if (qp < 0) error stop 'compress_slow_modes: quadruple precision is not available'
         call get_environment_variable('RADAU_KERNEL_COMPRESSION', env, envlen, envstat)
         if (envstat == 0 .and. trim(env) == '0') return

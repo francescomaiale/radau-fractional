@@ -28,7 +28,7 @@ module fast_stage
     use precision_mod, only: dp
     use frac_pde_2d, only: FracPDESolver2D, apply_diffusion_divergence
     use general_operator, only: GeneralOperator2D, gen_op_apply
-    use dst_backend, only: dst2_real_out_of_place, DST_SUCCESS
+    use dst_backend, only: dst2_real_grid, DST_SUCCESS
     use drift_preconditioner, only: drift_tridiagonal
     use spatial_backend, only: SpatialSolveOptions, SpatialSolveResult, SpatialBlockWorkspace, SpatialVariableWorkspace, &
         solve_coupled_variable_diffusion, solve_coupled_general_operator, solve_shifted_variable_diffusion, SPATIAL_SUCCESS, &
@@ -191,9 +191,14 @@ contains
             ! CG and COCG need a symmetric definite family. The general stencil is a(x) u_xx + c(x) u_yy + upwinded drift + cross
             ! term + g u: the drift of the uptake drivers, a cross term or variable a, c break the symmetry, and g > 0 (Allen-Cahn)
             ! the definiteness.
-            symmetric = maxval(abs(op%d_coef)) == 0.0_dp .and. maxval(abs(op%e_coef)) == 0.0_dp .and. &
-                maxval(abs(op%b_coef)) == 0.0_dp .and. maxval(op%a_coef) == minval(op%a_coef) .and. &
-                maxval(op%c_coef) == minval(op%c_coef) .and. maxval(op%g_coef) <= 0.0_dp
+            ! The coupled BiCGStab path never selects CG or COCG.
+            ! Preserve the symmetry check for scalar or split solves.
+            symmetric = .false.
+            if (mode /= MODE_LEAN .or. (coupling(1,1) > 0.0_dp .and. sum(abs(coupling))-abs(coupling(1,1)) == 0.0_dp)) then
+                symmetric = maxval(abs(op%d_coef)) == 0.0_dp .and. maxval(abs(op%e_coef)) == 0.0_dp .and. &
+                    maxval(abs(op%b_coef)) == 0.0_dp .and. maxval(op%a_coef) == minval(op%a_coef) .and. &
+                    maxval(op%c_coef) == minval(op%c_coef) .and. maxval(op%g_coef) <= 0.0_dp
+            end if
             call solve_lean(solver, h, coupling, b, x, options, result, symmetric, ok)
             if (ok .and. drift_scaled) n_drift = n_drift+1
         else if (mode /= MODE_PROD) then
@@ -231,7 +236,7 @@ contains
             max_iter = options%max_iterations
             bnorm = maxval(abs(b))
             tol = options%atol+options%rtol*bnorm
-            if (tol > 0.0_dp) then
+            if (tol > 0.0_dp .and. solver%dst_plan%valid()) then
                 call copy2(u, save2)
                 call setup_prec_real(solver, prec_r)
                 krylov_failed = .false.; its_used = 0
@@ -362,6 +367,8 @@ contains
         integer :: backend
         ok = .false.
         call ensure_pool(solver)
+        ! No callback or mutation of this intent(in) plan until the solve returns.
+        if (.not. solver%dst_plan%valid()) return
         call ensure_basis()
         bnorm = maxval(abs(b))
         thr = options%atol+options%rtol*bnorm
@@ -566,7 +573,30 @@ contains
     subroutine ensure_pool(solver)
         type(FracPDESolver2D), intent(in) :: solver
         integer(int64) :: nn, need
-        if (allocated(pool)) return
+        real(dp), save :: cached_mesh(4) = 0.0_dp
+        real(dp) :: mesh(4)
+        ! A serial application may change resolution or spacing between solves.
+        ! mu(1) and nu(1) also distinguish a periodic transform from Dirichlet.
+        mesh = [solver%dx,solver%dy,0.0_dp,0.0_dp]
+        if (allocated(solver%dst_plan%mu)) mesh(3) = solver%dst_plan%mu(1)
+        if (allocated(solver%dst_plan%nu)) mesh(4) = solver%dst_plan%nu(1)
+        if (allocated(pool)) then
+            if (nx == solver%Nx .and. ny == solver%Ny .and. all(cached_mesh == mesh)) return
+            key_inv = -1.0_dp
+            key_prec = -1.0_dp
+            key_c = -1.0_dp
+            key_drift = huge(1.0_dp)
+            drift_usable = .false.
+            drift_scaled = .false.
+            if (allocated(d_field)) deallocate(d_field,d_inv,d_buf,lam_x,lam_y)
+            cached_mesh = mesh
+            if (nx == solver%Nx .and. ny == solver%Ny) return
+            ! All active pointers are reassociated below, in the original order.
+            deallocate(pool)
+            pool_used = 0_int64
+            n_placed = 0
+        end if
+        cached_mesh = mesh
         nx = solver%Nx; ny = solver%Ny
         nn = int(nx, int64)*int(ny, int64)
         ! always: 19 real fields, 5 stage fields; lean: 8 more stage fields and the modal inverses; split: 13 complex fields
@@ -722,7 +752,7 @@ contains
         real(dp), intent(out) :: y(nx,ny)
         real(dp), intent(inout) :: wk(nx,ny)
         integer :: status
-        call dst2_real_out_of_place(solver%dst_plan, x, y, wk, status)
+        call dst2_real_grid(solver%dst_plan%nx, solver%dst_plan%ny, x, y, wk, status)
         if (status /= DST_SUCCESS) krylov_failed = .true.
     end subroutine fast_dst
 
@@ -814,16 +844,18 @@ contains
         type(FracPDESolver2D), intent(in) :: solver
         real(dp), intent(in) :: x(nx,ny,3)
         real(dp), intent(out) :: y(nx,ny,3), l(nx,ny,3)
-        integer :: a, c
-        real(dp) :: f
+        integer :: a, c, i, j
+        real(dp) :: f(3,3)
         do c = 1, 3
             call apply_g(solver, x(:,:,c), l(:,:,c))
         end do
-        y = x
-        do c = 1, 3
-            do a = 1, 3
-                f = theta*qm(a,c)
-                y(:,:,a) = y(:,:,a)-f*l(:,:,c)
+        ! Same three subtractions in increasing column order, no intermediate fields.
+        f = theta*qm
+        do a = 1, 3
+            do j = 1, ny
+                do i = 1, nx
+                    y(i,j,a) = ((x(i,j,a)-f(a,1)*l(i,j,1))-f(a,2)*l(i,j,2))-f(a,3)*l(i,j,3)
+                end do
             end do
         end do
     end subroutine op_coupled
